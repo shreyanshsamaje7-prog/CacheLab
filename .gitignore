@@ -1,0 +1,20 @@
+# build output
+build/
+*.o
+*.out
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# generated results (regenerate with scripts/run_all.sh); the folder itself is kept
+results/*
+!results/.gitkeep
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store

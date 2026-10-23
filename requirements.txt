@@ -1,0 +1,4 @@
+# Direct runtime dependencies, pinned to the versions CacheLab v0.1.0 was developed and tested with.
+matplotlib==3.10.8
+pandas==3.0.2
+numpy==2.4.4

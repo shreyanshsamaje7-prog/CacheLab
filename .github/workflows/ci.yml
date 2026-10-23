@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install Python dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Build (simulator, benchmark binaries, unit tests)
+        run: make all
+
+      - name: C++ unit tests
+        run: make test
+
+      - name: Python integration tests
+        run: python -m pytest tests -q
+
+      - name: Smoke-test the analysis pipeline (quick mode)
+        run: |
+          python -m analysis.run_sim_sweep --quick --n 32
+          python -m analysis.run_bench --quick
+          python -m analysis.plot_results
+
+      - name: Upload figures
+        uses: actions/upload-artifact@v4
+        with:
+          name: figures
+          path: results/figures/*.png
