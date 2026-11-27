@@ -19,6 +19,8 @@ FIGURES = RESULTS / "figures"
 
 def require_binary(path: Path) -> Path:
     if not path.exists():
+        if path.with_suffix(".exe").exists():
+            return path.with_suffix(".exe")
         sys.exit(f"error: {path} not found - run `make all` first")
     return path
 
@@ -50,6 +52,15 @@ def machine_info() -> dict:
                     info[label] = m.group(1).strip()
         except RuntimeError:
             pass
+    elif sys.platform == "win32":
+        try:
+            import winreg
+            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+            cpu_name, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+            info["cpu_model"] = cpu_name.strip()
+        except Exception:
+            info["cpu_model"] = os.environ.get("PROCESSOR_IDENTIFIER", platform.processor())
+
     cxx = os.environ.get("CXX", "g++")
     if shutil.which(cxx):
         try:

@@ -1,134 +1,227 @@
 # CacheLab - CPU Cache Simulator & Performance Analyzer
 
-[![CI](https://github.com/YOUR_USERNAME/cachelab/actions/workflows/ci.yml/badge.svg)](https://github.com/YOUR_USERNAME/cachelab/actions/workflows/ci.yml)
+[![CI](https://github.com/shreyansh/cachelab/actions/workflows/ci.yml/badge.svg)](https://github.com/shreyansh/cachelab/actions/workflows/ci.yml)
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-blue) ![Python](https://img.shields.io/badge/Python-3.11%2B-blue) ![License](https://img.shields.io/badge/license-MIT-green)
 
-CacheLab investigates how **memory access patterns affect performance**. It has two halves that are deliberately kept separate:
+CacheLab investigates how **memory access patterns, cache hierarchy, and spatial/temporal locality govern CPU performance**. The project combines two halves:
 
-1. **A configurable cache simulator (C++)** - direct-mapped, N-way set-associative and fully associative caches with LRU / FIFO / Random replacement, write-back + write-allocate, and 3C miss classification (compulsory / capacity / conflict).
-2. **A real benchmark (C++) and analysis pipeline (Python)** - five matrix-multiplication kernels (loop reordering, tiling, transposition) built at `-O0` ... `-O3 -march=native`, timed on your machine, with an optional `perf stat` wrapper for hardware counters.
+1. **A configurable multi-level cache simulator (C++)**:
+   - Direct-mapped, N-way set-associative, and fully associative caches.
+   - Replacement policies: **LRU**, **FIFO**, and deterministic **Random**.
+   - Write-back + write-allocate policy with dirty line eviction tracking.
+   - 3C miss classification (**Compulsory**, **Capacity**, **Conflict**) via an $O(1)$ shadow LRU cache.
+   - **Two-level cache hierarchy (L1 + L2)** with a non-inclusive / non-exclusive (NINE) inclusion policy.
+   - **Average Memory Access Time (AMAT)** performance modeling with configurable cycle latencies.
+   - CLI with Text, CSV, and JSON output formats.
+2. **A real matrix multiplication benchmark (C++) and analysis pipeline (Python)**:
+   - Five kernel variants: `ijk` (textbook), `ikj` (unit stride), `jki` (stride-N), `blocked` (tiled), and `ijk_bt` (transposed B).
+   - Built at `-O0`, `-O1`, `-O2`, `-O3`, and `-O3 -march=native` with element-wise correctness verification.
+   - Automated sweep, benchmarking, and Matplotlib visualization pipeline.
 
-> **Simulated results are not measurements of a real CPU.** The simulator models one idealised cache level; real processors have multiple levels, prefetchers, out-of-order execution and more. Figures are labelled `SIMULATED` or `MEASURED` and the two are never mixed. See [docs/METHODOLOGY.md](docs/METHODOLOGY.md).
+> **Methodology rule**: Simulated metrics and physical hardware measurements are strictly separated. The simulator models an ideal memory hierarchy; real CPUs feature hardware stride prefetchers, out-of-order execution, register allocation, and execution pipelines.
 
-## Quick start
+---
 
-Requirements: Linux/macOS, `g++` (C++17), GNU `make`, Python 3.11+.
+## Architecture
 
-```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements-dev.txt     # pinned versions
+```mermaid
+graph TD
+    subgraph Workload & Traces
+        T[Trace File R/W addr] --> SINK[AccessSink Callback]
+        M[Synthetic Matmul Generator ijk, ikj, jki, blocked] --> SINK
+    end
 
-make all                                # simulator + benchmark binaries + unit tests
-make check                              # C++ unit tests + Python integration tests
-scripts/run_all.sh                      # build, test, simulate, benchmark, plot (~1-2 min)
+    subgraph Cache Simulator C++
+        SINK --> L1[L1 Data Cache<br/>LRU / FIFO / Random<br/>Write-Back + Write-Allocate<br/>3C Miss Classification]
+        L1 -- L1 Miss (Fetch) --> L2[L2 Unified Cache<br/>NINE Inclusion Policy]
+        L1 -- L1 Dirty Eviction --> L2
+        L2 -- L2 Miss / Dirty Eviction --> MEM[Main Memory DRAM]
+        L1 & L2 & MEM --> STATS[Hierarchy Stats & AMAT Calculator]
+        STATS --> CLI[cachesim CLI<br/>Text / CSV / JSON]
+    end
+
+    subgraph Real Benchmark Harness C++
+        KERNELS[Matmul Kernels<br/>ijk, ikj, jki, blocked, ijk_bt] --> BENCH[bench_main.cpp<br/>Warm-up, N Repetitions,<br/>Numerical Verification]
+        BENCH --> BINS[matmul_bench_O0 ... O3native]
+    end
+
+    subgraph Analysis & Visualization Python
+        CLI --> SWEEP[analysis.run_sim_sweep]
+        BINS --> RUNBENCH[analysis.run_bench]
+        SWEEP --> SIMCSV[(results/sim_sweep.csv)]
+        RUNBENCH --> BENCHCSV[(results/bench.csv)]
+        BENCHCSV --> PLOT[analysis.plot_results]
+        SIMCSV --> PLOT
+        PLOT --> FIGS[results/figures/*.png]
+    end
 ```
 
-Results land in `results/*.csv` and `results/figures/*.png`. Use `scripts/run_all.sh --quick` for a 10-second smoke run.
+---
 
-## Using the simulator
+## Cache Hierarchy & AMAT Model
 
+### 1. Two-Level Hierarchy (L1 + L2)
+- **Routing**: All memory operations query L1 first. On an L1 hit, the request completes in L1 hit time ($t_{\text{L1}}$). On an L1 miss, dirty evictions from L1 are written back to L2, and the requested block is fetched from L2. If L2 misses, the block is fetched from main memory DRAM (`memory_reads++`). Dirty lines evicted from L2 are written back to DRAM (`memory_writes++`).
+- **Inclusion Policy**: **Non-inclusive / Non-exclusive (NINE)**. Blocks in L1 may or may not be in L2. Clean L1 evictions do not invalidate L2, and L2 evictions do not back-invalidate L1. This avoids invalidation thrashing and accurately models modern x86 microarchitectures (such as AMD Zen).
+
+### 2. Average Memory Access Time (AMAT)
+AMAT provides the expected latency per memory reference in clock cycles:
+$$\text{AMAT} = t_{\text{L1}} + m_{\text{L1}} \times (t_{\text{L2}} + m_{\text{L2\_local}} \times t_{\text{mem}})$$
+- $t_{\text{L1}}$: L1 hit latency (default: 4.0 cycles).
+- $m_{\text{L1}}$: L1 miss rate ($\text{L1 misses} / \text{L1 accesses}$).
+- $t_{\text{L2}}$: L2 hit latency (default: 14.0 cycles).
+- $m_{\text{L2\_local}}$: L2 local miss rate ($\text{L2 misses} / \text{L2 accesses}$).
+- $t_{\text{mem}}$: Main memory access penalty (default: 150.0 cycles).
+
+---
+
+## Quick Start
+
+### Prerequisites
+- C++17 compiler (`g++` 7+, `clang++` 5+, or MSVC)
+- GNU `make` or `cmake` (3.16+)
+- Python 3.10+
+
+### Build & Test
+
+```bash
+# Set up Python virtual environment
+python3 -m venv .venv
+source .venv/bin/activate       # On Windows: .venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
+
+# Option A: GNU Make
+make all                        # Compiles simulator, benchmarks (O0-O3native), and unit tests
+make test                       # Runs 312 C++ unit tests
+make pytest                     # Runs 17 Python integration tests
+make check                      # Runs all tests
+
+# Option B: CMake
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+---
+
+## Usage Examples
+
+### 1. Single-Level Simulation
+```bash
+./build/cachesim --size 8192 --block 64 --ways 4 --policy lru --gen matmul --n 64 --order ikj
+```
+
+### 2. Two-Level Hierarchy & AMAT Simulation
+```bash
+./build/cachesim --size 32768 --ways 8 --l2-size 262144 --l2-ways 8 \
+                 --l1-hit 4 --l2-hit 14 --mem-penalty 150 \
+                 --gen matmul --n 64 --order ikj
+```
+
+Output:
 ```console
-$ ./build/cachesim --size 8192 --block 64 --ways 4 --gen matmul --n 64 --order ikj
-CacheLab simulation
-  cache     : 8192 B, 64 B lines, 128 lines, 32 sets
-  mapping   : 4-way set-associative (4 ways), policy LRU
+CacheLab two-level hierarchy simulation
+  L1 cache  : 32768 B, 64 B lines, 512 lines, 64 sets, 8-way set-associative, policy LRU
+  L2 cache  : 262144 B, 64 B lines, 4096 lines, 512 sets, 8-way set-associative, policy LRU
+  hierarchy : Non-inclusive / Non-exclusive (NINE), write-back + write-allocate
+  latencies : L1 hit 4 cyc, L2 hit 14 cyc, memory penalty 150 cyc
   workload  : matmul n=64 order=ikj
 
+[L1 Data Cache]
   accesses  : 1048576 (786432 reads, 262144 writes)
   hits      : 1014784
   misses    : 33792 (33792 read, 0 write)
   hit rate  : 96.7773 %
+  miss rate : 3.2227 %
   miss types: compulsory 1536, capacity 32256, conflict 0
-  evictions : 33664 (504 dirty write-backs)
+  evictions : 33280 (504 dirty write-backs to L2)
+
+[L2 Unified Cache]
+  accesses  : 34296 (33792 reads, 504 write-backs)
+  hits      : 32760
+  misses    : 1536
+  local hit rate  : 95.5213 %
+  local miss rate : 4.4787 %
+  global miss rate: 0.1465 %
+  evictions : 0 (0 dirty write-backs to DRAM)
+
+[Main Memory (DRAM)]
+  transfers : 1536 (1536 reads/fills, 0 writes/writebacks)
+
+[Performance Metric]
+  AMAT      : 4.6675 cycles
+  formula   : AMAT = L1_hit + L1_miss_rate * (L2_hit + L2_miss_rate * mem_penalty)
 ```
 
-Use your own address trace (`R 0x7ffe1000` / `W 0x7ffe1008`, `#` comments allowed - e.g. converted from Valgrind/Lackey or Pin output):
-
+### 3. Trace File Input
 ```bash
-./build/cachesim --size 32768 --ways 8 --policy lru --trace my_program.trace --format json
+./build/cachesim --size 32768 --ways 8 --l2-size 262144 --trace trace.txt --format json
 ```
 
-Options: `--size --block --ways (1=direct, 0=fully assoc.) --policy lru|fifo|random --no-classify --format text|csv|json`. Run `./build/cachesim --help`.
+---
 
-## Running the real benchmark
+## Real Benchmark Measurements
 
-```bash
-./build/matmul_bench_O3 --n 512 --reps 5 --tile 32 --label O3
-python3 -m analysis.run_bench                 # all kernels x all -O levels x n = 128/256/512
-```
+The benchmark was executed directly on the host hardware using `python -m analysis.run_bench`:
 
-Every kernel's output is verified against the textbook `ijk` result before its time is reported.
+### Machine Specifications (`results/machine.json`)
+- **CPU**: 13th Gen Intel(R) Core(TM) i5-13420H (8 physical cores, 12 logical CPUs)
+- **Compiler**: g++ (C++17) with `-O3` and `-O3 -march=native`
+- **Host OS**: Windows 11 (AMD64)
+- **Validation**: Every kernel output verified element-wise against `ijk` before timing.
 
-### Hardware counters (Linux only, optional)
+### Kernel Performance ($N = 512$, `-O3`, 5 repetitions)
 
-```bash
-sudo apt install linux-tools-generic          # provides `perf`
-sudo sysctl kernel.perf_event_paranoid=1      # allow counter access
-python3 -m analysis.run_perf --opt O2 --n 512 # -> results/perf.csv
-python3 -m analysis.plot_results              # adds results/figures/perf_counters.png
-```
+| Kernel | Description | Best Time (ms) | Median Time (ms) | GFLOP/s | Speedup vs `ijk` | Verification |
+|---|---|:---:|:---:|:---:|:---:|:---:|
+| `ijk` | Textbook 3-loop nested order | 397.2 ms | 413.9 ms | 0.68 | 1.00x | PASS |
+| `ikj` | Unit-stride row-major access | 62.5 ms | 70.5 ms | 4.30 | **6.36x** | PASS |
+| `jki` | Stride-N column traversal | 884.7 ms | 927.3 ms | 0.30 | **0.45x** | PASS |
+| `blocked` | Tiled block computation (tile=32) | 83.1 ms | 88.9 ms | 3.23 | **4.78x** | PASS |
+| `ijk_bt` | Explicitly transposed B matrix | 104.9 ms | 120.8 ms | 2.56 | **3.79x** | PASS |
 
-Virtual machines and containers often expose no hardware counters; the script then records those events as unavailable instead of failing. Collect these on bare-metal Linux.
+### Optimization Level Comparison (`ikj` Kernel, $N = 512$)
 
-## What the simulator shows (deterministic, reproducible anywhere)
+| Optimization Level | Best Time (ms) | Throughput (GFLOP/s) | Relative Speedup |
+|---|:---:|:---:|:---:|
+| `-O0` | 335.0 ms | 0.80 GFLOP/s | 1.00x |
+| `-O2` | 62.8 ms | 4.27 GFLOP/s | 5.33x |
+| `-O3` | 62.5 ms | 4.30 GFLOP/s | 5.36x |
+| `-O3 -march=native` | **32.0 ms** | **8.38 GFLOP/s** | **10.47x** |
 
-All numbers: 64x64 `double` matrices, 64 B lines, LRU, memory-level trace (see methodology).
+### Tiling Parameter Sweep (`blocked` Kernel, $N = 512$, `-O3`)
 
-| 8 KiB cache | direct-mapped | 2-way | 4-way | 8-way | fully assoc. |
-|---|---|---|---|---|---|
-| `ijk` (textbook) | 67.3 % | 73.7 % | 74.5 % | 74.5 % | 96.8 % |
-| `ikj` | 87.8 % | 95.7 % | 96.8 % | 96.8 % | 96.8 % |
-| `jki` | 47.9 % | 49.6 % | 49.6 % | 49.6 % | 49.6 % |
-| `blocked` (tile 16) | 90.2 % | 97.6 % | 98.1 % | 96.6 % | 99.5 % |
+| Tile Size | Best Time (ms) | Throughput (GFLOP/s) | Notes |
+|:---:|:---:|:---:|---|
+| $T = 4$ | 81.0 ms | 3.32 GFLOP/s | High loop overhead |
+| $T = 8$ | 82.0 ms | 3.28 GFLOP/s | |
+| $T = 16$ | 73.9 ms | 3.63 GFLOP/s | Working set fits in cache |
+| $T = 32$ | 62.3 ms | 4.31 GFLOP/s | Good cache utilization |
+| **$T = 64$** | **58.9 ms** | **4.56 GFLOP/s** | **Optimal tile sweet spot** |
+| $T = 128$ | 78.3 ms | 3.43 GFLOP/s | Tile working set exceeds L1 cache |
 
-![hit rate vs size](docs/img/sim_hit_rate_vs_size.png)
+![Optimization Levels](docs/img/bench_opt_levels.png)
+![Tile Sweep](docs/img/bench_tile_sweep.png)
 
-Observations the data supports:
+---
 
-- **Loop order alone changes the hit rate from ~50 % to ~97 %.** `ikj` walks `B` and `C` along rows (unit stride) and uses every byte of each 64 B line; `jki` strides by a whole row and wastes most of each line.
-- **`ijk` on a direct-mapped cache is dominated by conflict misses** (309,540 of 343,332 misses). A 64-element row of `double` is 512 B, so a walk down a column of `B` lands in only 16 of the 128 sets. Associativity helps but only partly: 4-way is still at 74.5 % and only a fully associative cache recovers 96.8 %, because even 4-way maps the column to just 4 sets. A bigger cache of the same mapping would not fix it either.
-- **Tiling has a sweet spot.** With an 8 KiB cache the best tile is 8; tile 32-64 gives back the benefit because the tile working set no longer fits.
-- **More associativity is not always better under LRU.** At 32 KiB, 2-way beats fully associative for `ijk` (98.4 % vs 96.8 %) - cyclic reuse bigger than the cache is LRU's worst case. Worth reproducing with `--ways` and `--policy` to see for yourself.
+## Testing & Continuous Integration
 
-![associativity](docs/img/sim_associativity.png) ![miss types](docs/img/sim_miss_types.png)
+- **312 C++ Unit Tests** (`tests/test_cache.cpp`): Hand-calculated spatial/temporal locality checks, set associativity mappings, LRU/FIFO/Random replacement, 3C classifications, L1 hit, L1 miss / L2 hit, L1 and L2 miss, dirty writeback cascades, AMAT hand calculations, and config validation.
+- **17 Python Integration Tests** (`tests/test_integration.py`): Validates CLI formats (Text, CSV, JSON), CLI error exits, benchmark kernel correctness, and the automated plotting pipeline.
+- **Dual Build Support**: Both `make` and `cmake` verified with zero warnings under `-Wall -Wextra -Wpedantic`.
+- **Sanitizers**: AddressSanitizer and UndefinedBehaviorSanitizer enabled in CI.
+- **GitHub Actions**: Automated build and test on push and pull requests ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
 
-## Your measured results
-
-Benchmark numbers depend entirely on your CPU, compiler and OS, so none are committed here. After `scripts/run_all.sh`, paste your own table:
-
-| Kernel (n = 512, -O3) | best time (ms) | GFLOP/s | speed-up vs `ijk` |
-|---|---|---|---|
-| ijk | _fill in_ | | 1.0x |
-| ikj | | | |
-| blocked (tile = ?) | | | |
-
-Include `results/machine.json` (CPU model, cache sizes, compiler) alongside any numbers you publish. Honest note from development: on a CPU with a large L2, a well-ordered `ikj` loop is already close to blocked performance; blocking pays off more as `n` outgrows your caches. Report what *you* measure.
-
-## Project layout
-
-```
-include/cachelab/   cache.hpp  trace.hpp  matmul.hpp      public headers
-src/                cache.cpp  trace.cpp  matmul.cpp       library code
-                    cachesim_main.cpp  bench_main.cpp      the two executables
-tests/              test_cache.cpp (C++ unit)  test_integration.py (pytest end-to-end)
-analysis/           run_sim_sweep.py  run_bench.py  run_perf.py  plot_results.py  common.py
-scripts/run_all.sh  one-command pipeline
-docs/               ARCHITECTURE.md  METHODOLOGY.md  INTERVIEW_NOTES.md  NEXT_STEPS.md
-Makefile  CMakeLists.txt     two equivalent build systems
-requirements.txt  requirements.lock   pinned / fully-resolved Python dependencies
-```
-
-Design overview: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-
-## Testing
-
-- `make test` - 271 C++ checks: hand-calculated hit/miss scenarios (spatial/temporal locality, conflict vs capacity misses, LRU vs FIFO ordering, write-back accounting), config validation, trace parsing, and invariants (`hits + misses == accesses`, `compulsory + capacity + conflict == misses`) over every loop order and mapping.
-- `make pytest` - CLI behaviour and error handling, benchmark kernel agreement, `perf` output parsing, and the sweep -> plot pipeline.
-- CI runs all of the above plus a quick pipeline smoke test on every push.
+---
 
 ## Limitations
 
-Single cache level, data accesses only, no prefetcher, no TLB, no coherence, fixed 64-bit physical addresses taken as-is, and the matmul trace treats every operand as a memory access (no register allocation). Details and consequences in [docs/METHODOLOGY.md](docs/METHODOLOGY.md).
+- **Memory accesses modeled**: The simulator processes data accesses; instruction cache simulation and TLB address translation are not currently modeled.
+- **Single-core**: Multi-core cache coherence protocols (e.g. MESI/MOESI) and interconnect contention are omitted.
+- **Hardware vs Model**: Hardware counters (`perf stat`) are supported on Linux systems; environments without counter access record events as unavailable.
+
+---
 
 ## License
 

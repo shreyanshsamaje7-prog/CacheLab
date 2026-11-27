@@ -45,6 +45,7 @@ struct AccessResult {
   MissType miss_type = MissType::None;
   bool evicted = false;     // a valid line was replaced
   bool writeback = false;   // the replaced line was dirty
+  std::uint64_t evicted_address = 0;  // byte address of evicted line
 };
 
 struct CacheStats {
@@ -104,6 +105,67 @@ class Cache {
 
   std::unordered_set<std::uint64_t> seen_blocks_;  // for compulsory misses
   LruTable shadow_;                                // fully-associative LRU, same capacity
+};
+
+// Illustrative access latencies (in processor cycles) for AMAT modeling.
+struct HierarchyLatencies {
+  double l1_hit_cycles = 4.0;
+  double l2_hit_cycles = 14.0;
+  double mem_penalty_cycles = 150.0;
+};
+
+// Configuration for a two-level cache hierarchy (L1 + L2).
+// Inclusion policy: Non-inclusive / Non-exclusive (NINE) with write-back + write-allocate.
+struct HierarchyConfig {
+  CacheConfig l1;
+  CacheConfig l2;
+  HierarchyLatencies latencies;
+
+  void validate() const;
+};
+
+struct HierarchyAccessResult {
+  bool l1_hit = false;
+  bool l2_hit = false;
+  bool memory_access = false;
+  bool l1_writeback_to_l2 = false;
+  bool l2_writeback_to_mem = false;
+};
+
+struct HierarchyStats {
+  CacheStats l1;
+  CacheStats l2;
+  std::uint64_t memory_reads = 0;
+  std::uint64_t memory_writes = 0;
+
+  std::uint64_t memory_accesses() const { return memory_reads + memory_writes; }
+
+  // AMAT = L1_hit + L1_miss_rate * (L2_hit + L2_local_miss_rate * mem_penalty)
+  double amat(const HierarchyLatencies& lat) const {
+    const double l1_mr = l1.miss_rate();
+    const double l2_mr = l2.miss_rate();
+    return lat.l1_hit_cycles + l1_mr * (lat.l2_hit_cycles + l2_mr * lat.mem_penalty_cycles);
+  }
+};
+
+class CacheHierarchy {
+ public:
+  explicit CacheHierarchy(const HierarchyConfig& config);
+
+  HierarchyAccessResult access(std::uint64_t address, bool is_write);
+  void reset();
+
+  const Cache& l1() const { return l1_; }
+  const Cache& l2() const { return l2_; }
+  const HierarchyStats& stats() const { return stats_; }
+  const HierarchyConfig& config() const { return cfg_; }
+  double amat() const { return stats_.amat(cfg_.latencies); }
+
+ private:
+  HierarchyConfig cfg_;
+  Cache l1_;
+  Cache l2_;
+  HierarchyStats stats_;
 };
 
 }  // namespace cachelab

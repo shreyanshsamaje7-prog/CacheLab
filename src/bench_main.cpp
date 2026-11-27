@@ -18,6 +18,32 @@
 
 #include "cachelab/matmul.hpp"
 
+#ifdef _WIN32
+#include <windows.h>
+struct BenchmarkTimer {
+  LARGE_INTEGER freq;
+  LARGE_INTEGER start;
+  BenchmarkTimer() {
+    QueryPerformanceFrequency(&freq);
+  }
+  void tic() { QueryPerformanceCounter(&start); }
+  double toc_ms() const {
+    LARGE_INTEGER stop;
+    QueryPerformanceCounter(&stop);
+    return static_cast<double>(stop.QuadPart - start.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+  }
+};
+#else
+struct BenchmarkTimer {
+  std::chrono::steady_clock::time_point start;
+  void tic() { start = std::chrono::steady_clock::now(); }
+  double toc_ms() const {
+    const auto stop = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(stop - start).count();
+  }
+};
+#endif
+
 using namespace cachelab;
 
 namespace {
@@ -112,11 +138,11 @@ int main(int argc, char** argv) {
       for (std::size_t w = 0; w < warmup; ++w) k->fn(A.data(), B.data(), C.data(), n, tile);
 
       std::vector<double> ms;
+      BenchmarkTimer timer;
       for (std::size_t r = 0; r < reps; ++r) {
-        const auto t0 = std::chrono::steady_clock::now();
+        timer.tic();
         k->fn(A.data(), B.data(), C.data(), n, tile);
-        const auto t1 = std::chrono::steady_clock::now();
-        ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        ms.push_back(timer.toc_ms());
       }
 
       // The checksum keeps the result observable so the compiler cannot discard the work.

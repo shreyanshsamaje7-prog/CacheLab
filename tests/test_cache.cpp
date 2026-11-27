@@ -240,6 +240,147 @@ static void test_reset() {
   CHECK_EQ(c.stats().misses, before);
 }
 
+// --- Two-level Hierarchy & AMAT tests -----------------------------------------
+
+static void test_hierarchy_hit_miss_and_memory() {
+  HierarchyConfig hc;
+  hc.l1 = cfg(256, 64, 1);   // 4 lines direct-mapped
+  hc.l2 = cfg(1024, 64, 4);  // 16 lines 4-way associative
+  hc.latencies = {4.0, 14.0, 150.0};
+  CacheHierarchy h(hc);
+
+  // 1. Initial access to 0x0: misses L1 and L2, fetches from memory.
+  auto r1 = h.access(0x0, false);
+  CHECK(!r1.l1_hit);
+  CHECK(!r1.l2_hit);
+  CHECK(r1.memory_access);
+  CHECK_EQ(h.stats().memory_reads, 1u);
+
+  // 2. Immediate re-access to 0x0: hits in L1!
+  auto r2 = h.access(0x0, false);
+  CHECK(r2.l1_hit);
+  CHECK(!r2.l2_hit);
+  CHECK(!r2.memory_access);
+  CHECK_EQ(h.stats().l1.hits, 1u);
+  CHECK_EQ(h.stats().l2.accesses, 1u);
+
+  // 3. Evict 0x0 from L1 by accessing address that maps to set 0 in L1: 256 (0x100).
+  auto r3 = h.access(256, false);
+  CHECK(!r3.l1_hit);
+  CHECK(!r3.l2_hit);
+  CHECK(r3.memory_access);
+
+  // 4. Access 0x0 again: L1 misses (was evicted by 256), but L2 hits (L2 holds both)!
+  auto r4 = h.access(0x0, false);
+  CHECK(!r4.l1_hit);
+  CHECK(r4.l2_hit);
+  CHECK(!r4.memory_access);
+  CHECK_EQ(h.stats().l2.hits, 1u);
+}
+
+static void test_hierarchy_dirty_writebacks() {
+  HierarchyConfig hc;
+  hc.l1 = cfg(256, 64, 1);   // 4 sets, 1 line per set
+  hc.l2 = cfg(512, 64, 1);   // 8 sets, 1 line per set (direct mapped)
+  hc.latencies = {4.0, 14.0, 150.0};
+  CacheHierarchy h(hc);
+
+  // Write to 0x0. Misses L1 and L2, fills into L1 and becomes dirty in L1.
+  h.access(0x0, true);
+  CHECK_EQ(h.stats().l1.writebacks, 0u);
+  CHECK_EQ(h.stats().l2.writes, 0u);
+
+  // Access 256 (set 0 in L1). Evicts 0x0 from L1 as dirty!
+  // L1 writes back 0x0 to L2.
+  auto r = h.access(256, false);
+  CHECK(r.l1_writeback_to_l2);
+  CHECK_EQ(h.stats().l1.writebacks, 1u);
+  CHECK_EQ(h.stats().l2.writes, 1u);
+  CHECK_EQ(h.stats().memory_writes, 0u);
+
+  // Now in L2, 0x0 maps to set 0 (block 0 % 8 = 0).
+  // Address 512 also maps to set 0 in L2 (block 8 % 8 = 0).
+  // When 512 is accessed and misses L2, L2 evicts 0x0!
+  // Because 0x0 was dirty in L2, L2 writes it back to main memory.
+  auto r_evict_l2 = h.access(512, false);
+  CHECK(r_evict_l2.l2_writeback_to_mem);
+  CHECK_EQ(h.stats().l2.writebacks, 1u);
+  CHECK_EQ(h.stats().memory_writes, 1u);
+}
+
+static void test_hierarchy_amat_calculation() {
+  // 1. Direct hand-computed verification of the formula:
+  // L1: 100 accesses, 90 hits, 10 misses -> L1 miss rate = 0.10
+  // L2: receives 10 accesses, 8 hits, 2 misses -> L2 miss rate = 0.20
+  // latencies: L1 hit = 4.0, L2 hit = 14.0, mem = 150.0
+  // AMAT = 4.0 + 0.10 * (14.0 + 0.20 * 150.0) = 4.0 + 0.10 * 44.0 = 8.4 cycles.
+  HierarchyLatencies lat{4.0, 14.0, 150.0};
+  HierarchyStats hs;
+  hs.l1.accesses = 100; hs.l1.hits = 90; hs.l1.misses = 10;
+  hs.l2.accesses = 10; hs.l2.hits = 8; hs.l2.misses = 2;
+  CHECK(std::abs(hs.amat(lat) - 8.4) < 1e-9);
+
+  // 2. End-to-end simulation verification:
+  HierarchyConfig hc;
+  hc.l1 = cfg(1024, 64, 2);
+  hc.l2 = cfg(4096, 64, 4);
+  hc.latencies = lat;
+  CacheHierarchy h(hc);
+
+  // 10 distinct lines: 1st access misses both L1 and L2 (10 L1 misses, 10 L2 misses)
+  for (std::uint64_t i = 0; i < 10; ++i) {
+    h.access(i * 64, false);
+  }
+  // Now 90 accesses hitting in L1 (9 accesses to each of the 10 lines):
+  for (int rep = 0; rep < 9; ++rep) {
+    for (std::uint64_t i = 0; i < 10; ++i) {
+      h.access(i * 64, false);
+    }
+  }
+
+  const auto& s = h.stats();
+  CHECK_EQ(s.l1.accesses, 100u);
+  CHECK_EQ(s.l1.hits, 90u);
+  CHECK_EQ(s.l1.misses, 10u);
+  CHECK_EQ(s.l2.accesses, 10u);
+  CHECK_EQ(s.l2.hits, 0u);
+  CHECK_EQ(s.l2.misses, 10u);
+  // L1 miss rate = 0.10, L2 miss rate = 1.0
+  // AMAT = 4.0 + 0.10 * (14.0 + 1.0 * 150.0) = 4.0 + 0.10 * 164.0 = 20.4 cycles.
+  CHECK(std::abs(h.amat() - 20.4) < 1e-9);
+}
+
+static void test_hierarchy_invariants_and_workloads() {
+  HierarchyConfig hc;
+  hc.l1 = cfg(1024, 64, 2);
+  hc.l2 = cfg(4096, 64, 4);
+  hc.latencies = {4.0, 12.0, 120.0};
+  CacheHierarchy h(hc);
+
+  MatmulTraceParams p; p.n = 16; p.order = LoopOrder::IKJ; p.tile = 4;
+  generate_matmul_trace(p, [&](std::uint64_t a, bool w) { h.access(a, w); });
+
+  const auto& s = h.stats();
+  CHECK_EQ(s.l1.accesses, s.l1.hits + s.l1.misses);
+  CHECK_EQ(s.l2.accesses, s.l2.hits + s.l2.misses);
+  CHECK_EQ(s.l2.accesses, s.l1.misses + s.l1.writebacks);
+  CHECK_EQ(s.memory_reads, s.l2.read_misses);
+  CHECK_EQ(s.memory_writes, s.l2.writebacks);
+  CHECK(h.amat() >= hc.latencies.l1_hit_cycles);
+}
+
+static void test_hierarchy_validation() {
+  HierarchyConfig hc;
+  hc.l1 = cfg(2048, 64, 2);
+  hc.l2 = cfg(1024, 64, 2); // Error: L2 < L1
+  hc.latencies = {4.0, 14.0, 150.0};
+  CHECK_THROWS(hc.validate());
+
+  hc.l2 = cfg(4096, 64, 2);
+  hc.latencies.l1_hit_cycles = -1.0; // Error: negative latency
+  CHECK_THROWS(hc.validate());
+}
+
 int main() {
   test_spatial_locality();
   test_temporal_locality();
@@ -257,6 +398,12 @@ int main() {
   test_invariants_on_workloads();
   test_locality_ranking();
   test_reset();
+
+  test_hierarchy_hit_miss_and_memory();
+  test_hierarchy_dirty_writebacks();
+  test_hierarchy_amat_calculation();
+  test_hierarchy_invariants_and_workloads();
+  test_hierarchy_validation();
 
   if (g_failures) { std::cerr << g_failures << " of " << g_checks << " checks FAILED\n"; return 1; }
   std::cout << "All " << g_checks << " checks passed\n";

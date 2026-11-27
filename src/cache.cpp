@@ -151,6 +151,8 @@ AccessResult Cache::access(std::uint64_t address, bool is_write) {
   const std::uint32_t v = choose_victim(set);
   if (set[v].valid) {
     result.evicted = true;
+    const std::uint64_t evicted_block = (set[v].tag << index_bits_) | set_index;
+    result.evicted_address = evicted_block << offset_bits_;
     ++stats_.evictions;
     if (set[v].dirty) { result.writeback = true; ++stats_.writebacks; }
   }
@@ -160,6 +162,70 @@ AccessResult Cache::access(std::uint64_t address, bool is_write) {
   set[v].last_used = tick_;
   set[v].inserted = tick_;
   return result;
+}
+
+void HierarchyConfig::validate() const {
+  l1.validate();
+  l2.validate();
+  if (latencies.l1_hit_cycles < 0 || latencies.l2_hit_cycles < 0 || latencies.mem_penalty_cycles < 0) {
+    throw std::invalid_argument("latencies must be non-negative");
+  }
+  if (l2.size_bytes < l1.size_bytes) {
+    throw std::invalid_argument("L2 cache size must be >= L1 cache size");
+  }
+}
+
+CacheHierarchy::CacheHierarchy(const HierarchyConfig& config)
+    : cfg_(config), l1_(config.l1), l2_(config.l2) {
+  cfg_.validate();
+}
+
+void CacheHierarchy::reset() {
+  l1_.reset();
+  l2_.reset();
+  stats_ = HierarchyStats{};
+}
+
+HierarchyAccessResult CacheHierarchy::access(std::uint64_t address, bool is_write) {
+  HierarchyAccessResult res;
+  AccessResult l1_res = l1_.access(address, is_write);
+  if (l1_res.hit) {
+    res.l1_hit = true;
+    stats_.l1 = l1_.stats();
+    stats_.l2 = l2_.stats();
+    return res;
+  }
+
+  // L1 miss
+  res.l1_hit = false;
+
+  // 1. If L1 evicted a dirty line, write it back to L2
+  if (l1_res.writeback) {
+    res.l1_writeback_to_l2 = true;
+    AccessResult l2_wb = l2_.access(l1_res.evicted_address, /*is_write=*/true);
+    if (l2_wb.writeback) {
+      res.l2_writeback_to_mem = true;
+      ++stats_.memory_writes;
+    }
+  }
+
+  // 2. Fetch missing line through L2 into L1 (read request)
+  AccessResult l2_res = l2_.access(address, /*is_write=*/false);
+  if (l2_res.hit) {
+    res.l2_hit = true;
+  } else {
+    res.l2_hit = false;
+    res.memory_access = true;
+    ++stats_.memory_reads;
+    if (l2_res.writeback) {
+      res.l2_writeback_to_mem = true;
+      ++stats_.memory_writes;
+    }
+  }
+
+  stats_.l1 = l1_.stats();
+  stats_.l2 = l2_.stats();
+  return res;
 }
 
 }  // namespace cachelab

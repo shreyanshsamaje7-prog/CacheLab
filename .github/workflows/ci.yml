@@ -29,6 +29,17 @@ jobs:
       - name: Python integration tests
         run: python -m pytest tests -q
 
+      - name: Build and test with CMake
+        run: |
+          cmake -B build_cmake -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_cmake
+          ctest --test-dir build_cmake --output-on-failure
+
+      - name: AddressSanitizer & UndefinedBehaviorSanitizer
+        run: |
+          g++ -std=c++17 -fsanitize=address,undefined -O1 -g -Iinclude tests/test_cache.cpp src/cache.cpp src/trace.cpp -o build/test_cache_asan
+          ./build/test_cache_asan
+
       - name: Smoke-test the analysis pipeline (quick mode)
         run: |
           python -m analysis.run_sim_sweep --quick --n 32

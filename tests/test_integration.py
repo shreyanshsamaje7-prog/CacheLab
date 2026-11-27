@@ -14,12 +14,15 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 CACHESIM = ROOT / "build" / "cachesim"
 BENCH = ROOT / "build" / "matmul_bench_O2"
 
 
 def _need(binary: Path) -> Path:
     if not binary.exists():
+        if binary.with_suffix(".exe").exists():
+            return binary.with_suffix(".exe")
         pytest.fail(f"{binary} missing - run `make all` first")
     return binary
 
@@ -139,3 +142,29 @@ def test_sweep_and_plot_pipeline(tmp_path):
                    cwd=env_cwd, check=True, capture_output=True)
     assert (figs / "sim_hit_rate_vs_size.png").stat().st_size > 5_000
     assert (figs / "sim_miss_types.png").exists()
+
+
+def test_two_level_hierarchy_json_output():
+    out = sim_json("--size", "8192", "--ways", "4", "--l2-size", "65536", "--l2-ways", "8",
+                   "--gen", "matmul", "--n", "16", "--order", "ikj")
+    assert "hierarchy" in out
+    assert out["hierarchy"]["policy"] == "NINE"
+    assert "l1_stats" in out and "l2_stats" in out and "amat" in out
+    amat_info = out["amat"]
+    assert amat_info["amat_cycles"] > 0
+    l1_mr = out["l1_stats"]["miss_rate"]
+    l2_mr = out["l2_stats"]["miss_rate"]
+    expected_amat = 4.0 + l1_mr * (14.0 + l2_mr * 150.0)
+    assert abs(amat_info["amat_cycles"] - expected_amat) < 1e-6
+
+
+def test_two_level_hierarchy_csv_output():
+    proc = sim("--size", "8192", "--ways", "4", "--l2-size", "65536", "--l2-ways", "8",
+               "--gen", "matmul", "--n", "16", "--order", "ikj", "--format", "csv")
+    rows = list(csv.DictReader(io.StringIO(proc.stdout)))
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["l1_size"] == "8192"
+    assert row["l2_size"] == "65536"
+    assert float(row["amat"]) > 0
+
